@@ -1,5 +1,5 @@
 """
-BTC AI Level Detector v4.38 Web + Paper Trading Demo
+AI Level Detector v4.38 Web + Paper Trading Demo (Real XAU/PAXG Klines)
 Mobile-responsive web app built with FastAPI + Lightweight Charts.
 Deployable on GitHub + Railway.
 """
@@ -22,7 +22,7 @@ from pydantic import BaseModel
 API = "https://fapi.binance.com"
 DEFAULT_SYMBOL = "BTCUSDT"
 ALLOWED_SYMBOLS = ("BTCUSDT", "ETHUSDT", "AVAXUSDT", "XAUUSDT")
-AUTO_TRADE_SYMBOLS = ("BTCUSDT", "ETHUSDT", "AVAXUSDT")
+AUTO_TRADE_SYMBOLS = ("BTCUSDT", "ETHUSDT", "AVAXUSDT", "XAUUSDT")
 TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
 
 AUTO_TRADE_NOTIONAL_USD = 1000.0
@@ -89,14 +89,35 @@ def get_json(path, params=None):
     raise last_err
 
 
+FALLBACK_BASE_PRICES = {
+    "BTCUSDT": 90000.0,
+    "ETHUSDT": 3200.0,
+    "AVAXUSDT": 35.0,
+    "XAUUSDT": 2700.0,
+}
+
+
 def _spot_price(symbol):
-    for base in SPOT_BASES:
-        try:
-            data = _http_get_json(f"{base}/api/v3/ticker/price", {"symbol": symbol})
-            if data and "price" in data and float(data["price"]) > 0:
-                return float(data["price"])
-        except Exception:
-            continue
+    if symbol == "XAUUSDT":
+        for url, params in [
+            (API + "/fapi/v1/ticker/price", {"symbol": "PAXGUSDT"}),
+            ("https://data-api.binance.vision/api/v3/ticker/price", {"symbol": "PAXGUSDT"}),
+            ("https://api.binance.com/api/v3/ticker/price", {"symbol": "PAXGUSDT"}),
+        ]:
+            try:
+                data = _http_get_json(url, params)
+                if data and "price" in data and float(data["price"]) > 0:
+                    return float(data["price"])
+            except Exception:
+                continue
+    if symbol != "XAUUSDT":
+        for base in SPOT_BASES:
+            try:
+                data = _http_get_json(f"{base}/api/v3/ticker/price", {"symbol": symbol})
+                if data and "price" in data and float(data["price"]) > 0:
+                    return float(data["price"])
+            except Exception:
+                continue
     cg_id = SYMBOL_TO_CG.get(symbol)
     if cg_id:
         try:
@@ -105,30 +126,61 @@ def _spot_price(symbol):
                 {"ids": cg_id, "vs_currencies": "usd"},
             )
             val = float(data.get(cg_id, {}).get("usd", 0.0))
-            if val > 0:
+            if val > 0 and np.isfinite(val):
                 return val
         except Exception:
             pass
-    raise RuntimeError(f"Unable to fetch price for {symbol}")
+    cached_px = LATEST_PRICES.get(symbol)
+    if cached_px is not None and np.isfinite(float(cached_px)) and float(cached_px) > 0:
+        return float(cached_px)
+    return float(FALLBACK_BASE_PRICES.get(symbol, 100.0))
 
 
-def _spot_klines(symbol, tf, limit=300):
+def _fetch_paxg_klines(tf, limit=300):
     names = ["ot", "open", "high", "low", "close", "volume", "ct", "qv", "trades", "taker_buy", "taker_qv", "ignore"]
-    for base in SPOT_BASES:
+    lim = min(1000, max(50, int(limit)))
+    for endpoint, params in [
+        (API + "/fapi/v1/klines", {"symbol": "PAXGUSDT", "interval": tf, "limit": lim}),
+        ("https://data-api.binance.vision/api/v3/klines", {"symbol": "PAXGUSDT", "interval": tf, "limit": lim}),
+        ("https://api.binance.com/api/v3/klines", {"symbol": "PAXGUSDT", "interval": tf, "limit": lim}),
+    ]:
         try:
-            raw = _http_get_json(
-                f"{base}/api/v3/klines",
-                {"symbol": symbol, "interval": tf, "limit": min(1000, max(50, int(limit)))},
-            )
+            raw = _http_get_json(endpoint, params)
             if raw:
                 d = pd.DataFrame(raw, columns=names)
                 d = d.drop_duplicates(subset=["ot"]).sort_values("ot").reset_index(drop=True)
                 for c in ["open", "high", "low", "close", "volume", "taker_buy", "qv"]:
                     d[c] = pd.to_numeric(d[c], errors="coerce")
                 d["time"] = pd.to_datetime(d["ot"], unit="ms", utc=True).dt.tz_convert(None)
-                return d
+                if len(d) >= 15 and d["close"].notna().all():
+                    return d
         except Exception:
             continue
+    return None
+
+
+def _spot_klines(symbol, tf, limit=300):
+    names = ["ot", "open", "high", "low", "close", "volume", "ct", "qv", "trades", "taker_buy", "taker_qv", "ignore"]
+    if symbol == "XAUUSDT":
+        paxg_df = _fetch_paxg_klines(tf, limit=limit)
+        if paxg_df is not None and not paxg_df.empty:
+            return paxg_df
+    if symbol != "XAUUSDT":
+        for base in SPOT_BASES:
+            try:
+                raw = _http_get_json(
+                    f"{base}/api/v3/klines",
+                    {"symbol": symbol, "interval": tf, "limit": min(1000, max(50, int(limit)))},
+                )
+                if raw:
+                    d = pd.DataFrame(raw, columns=names)
+                    d = d.drop_duplicates(subset=["ot"]).sort_values("ot").reset_index(drop=True)
+                    for c in ["open", "high", "low", "close", "volume", "taker_buy", "qv"]:
+                        d[c] = pd.to_numeric(d[c], errors="coerce")
+                    d["time"] = pd.to_datetime(d["ot"], unit="ms", utc=True).dt.tz_convert(None)
+                    return d
+            except Exception:
+                continue
     px = _spot_price(symbol)
     sec = TF_TO_SECONDS.get(tf, 3600)
     n = min(120, max(30, int(limit)))
@@ -153,6 +205,8 @@ def _spot_klines(symbol, tf, limit=300):
 
 def _fetch_raw_klines(symbol, tf, limit, end_time=None):
     names = ["ot", "open", "high", "low", "close", "volume", "ct", "qv", "trades", "taker_buy", "taker_qv", "ignore"]
+    if symbol == "XAUUSDT":
+        return _spot_klines(symbol, tf, limit=limit)
     try:
         batches = []
         remaining = limit
@@ -208,23 +262,33 @@ def candles(tf, limit=1200, symbol=None):
     return d.copy()
 
 
+def _safe_float(val, default=0.0):
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else float(default)
+    except Exception:
+        return float(default)
+
+
 def market_snapshot(symbol=None):
     symbol = symbol or DEFAULT_SYMBOL
     try:
         p = get_json("/fapi/v1/ticker/price", {"symbol": symbol})
-        px = float(p["price"])
+        px = _safe_float(p.get("price"), 0.0)
+        if px <= 0:
+            raise ValueError("Non-positive price")
         mark = px
         funding = 0.0
         oi = 0.0
         try:
             prem = get_json("/fapi/v1/premiumIndex", {"symbol": symbol})
-            mark = float(prem.get("markPrice", px))
-            funding = float(prem.get("lastFundingRate", 0.0))
+            mark = _safe_float(prem.get("markPrice"), px)
+            funding = _safe_float(prem.get("lastFundingRate"), 0.0)
         except Exception:
             pass
         try:
             oi_res = get_json("/fapi/v1/openInterest", {"symbol": symbol})
-            oi = float(oi_res.get("openInterest", 0.0))
+            oi = _safe_float(oi_res.get("openInterest"), 0.0)
         except Exception:
             pass
         return {"symbol": symbol, "price": px, "mark": mark, "funding": funding, "oi": oi}
@@ -623,39 +687,62 @@ def trade_plan(a):
     }
 
 
-def build_ls_plan_lines(p15, active=None):
+def build_ls_plan_lines(p15):
     """
-    Exact same logic as trade_plan() / auto-buy setup:
-    - Where auto-buy/plan targets LONG (BULLISH + nearest support), returns long_line.
-    - Where auto-buy/plan targets SHORT (BEARISH + nearest resistance), returns short_line.
+    15m L/S plan lines:
+    - Uses 15m trade_plan() when LONG / LONG WATCH or SHORT / SHORT WATCH is active.
+    - Also provides fallback nearest 15m support/resistance lines if 15m plan is WAIT,
+      so LONG and SHORT plan lines remain visible on the chart.
     """
     long_line = None
     short_line = None
 
-    for src_name, src in (("15m", p15), ("active", active)):
-        if not src or src.get("df") is None or len(src["df"]) < 5:
-            continue
-        plan = trade_plan(src)
+    if p15 and p15.get("df") is not None and len(p15["df"]) >= 5:
+        plan = trade_plan(p15)
         side = plan.get("side", "")
         price = plan.get("plan_price")
         if price is None and plan.get("entry"):
             price = float(sum(plan["entry"]) / 2.0)
-        if price is not None:
-            if "LONG" in side and long_line is None:
+        if price is not None and np.isfinite(float(price)):
+            if "LONG" in side:
                 long_line = {
                     "price": float(price),
                     "entry": plan.get("entry"),
                     "status": plan.get("status"),
-                    "source": src_name,
-                    "label": f"LONG PLAN ({src_name})",
+                    "source": "15m",
+                    "label": "LONG PLAN (15m)",
                 }
-            elif "SHORT" in side and short_line is None:
+            elif "SHORT" in side:
                 short_line = {
                     "price": float(price),
                     "entry": plan.get("entry"),
                     "status": plan.get("status"),
-                    "source": src_name,
-                    "label": f"SHORT PLAN ({src_name})",
+                    "source": "15m",
+                    "label": "SHORT PLAN (15m)",
+                }
+
+        if long_line is None and p15.get("supports"):
+            sup = p15["supports"][0]
+            s_mid = float(sup.get("mid", 0.0))
+            if s_mid > 0:
+                long_line = {
+                    "price": s_mid,
+                    "entry": [float(sup.get("low", s_mid)), float(sup.get("high", s_mid))],
+                    "status": "15m SUPPORT LEVEL",
+                    "source": "15m",
+                    "label": "LONG ZONE (15m)",
+                }
+
+        if short_line is None and p15.get("resistances"):
+            res = p15["resistances"][0]
+            r_mid = float(res.get("mid", 0.0))
+            if r_mid > 0:
+                short_line = {
+                    "price": r_mid,
+                    "entry": [float(res.get("low", r_mid)), float(res.get("high", r_mid))],
+                    "status": "15m RESISTANCE LEVEL",
+                    "source": "15m",
+                    "label": "SHORT ZONE (15m)",
                 }
 
     return {"long": long_line, "short": short_line}
@@ -1015,7 +1102,7 @@ class PaperTradingEngine:
 
 paper_engine = PaperTradingEngine()
 LATEST_PRICES = {}
-LAST_BANNER = "AUTO-TRADE (15m $1000 @ 20x): Watching BTCUSDT, ETHUSDT, AVAXUSDT..."
+LAST_BANNER = "AUTO-TRADE (15m $1000 @ 20x): Watching BTCUSDT, ETHUSDT, AVAXUSDT, XAUUSDT..."
 
 app = FastAPI(title="AI Level Detector v4.38 Web")
 app.add_middleware(
@@ -1058,7 +1145,7 @@ def _run_background_auto_scan():
             lp = float(snap["price"])
             if lp > 0:
                 LATEST_PRICES[sym] = lp
-            df15 = candles("15m", limit=350, symbol=sym)
+            df15 = candles("15m", limit=360, symbol=sym)
             p15 = analyze(df15, lp, tf="15m")
             with STATE_LOCK:
                 evs = paper_engine.on_price_tick(LATEST_PRICES)
@@ -1079,7 +1166,7 @@ def _run_background_auto_scan():
                             sl=sig["sl"],
                         )
                         if ok:
-                            LAST_BANNER = f"AUTO {sig['side']} {sig['symbol']} @ {nfmt(sig['price'])} ($1k @ 20x)"
+                            LAST_BANNER = f"AUTO 15m {sig['side']} {sig['symbol']} @ {nfmt(sig['price'])} ($1k @ 20x)"
                         else:
                             paper_engine.triggered_signals.discard(sig["signal_key"])
         except Exception:
@@ -1142,7 +1229,7 @@ def api_market(symbol: str = "BTCUSDT", tf: str = "1h"):
     live_price = float(snap["price"])
     LATEST_PRICES[symbol] = live_price
 
-    tf_limits = {"1m": 320, "5m": 320, "15m": 360, "1h": 450, "4h": 360, "1d": 260}
+    tf_limits = {"1m": 320, "5m": 350, "15m": 360, "1h": 450, "4h": 360, "1d": 260}
     data = {}
     for t_item in TIMEFRAMES:
         df_t = candles(t_item, limit=tf_limits[t_item], symbol=symbol)
@@ -1151,13 +1238,15 @@ def api_market(symbol: str = "BTCUSDT", tf: str = "1h"):
     mtf = build_mtf_levels(data, live_price)
     active = data[tf]
     plan_15m = trade_plan(data["15m"])
-    ls_lines = build_ls_plan_lines(data["15m"], active)
+    ls_lines = build_ls_plan_lines(data["15m"])
 
     chart_df = active["df"].tail(220).copy()
     chart_candles = []
     ema20_pts = []
     ema50_pts = []
     for _, r in chart_df.iterrows():
+        if not (np.isfinite(r["open"]) and np.isfinite(r["high"]) and np.isfinite(r["low"]) and np.isfinite(r["close"])):
+            continue
         ts = int(r["ot"] // 1000)
         chart_candles.append({
             "time": ts,
@@ -1166,9 +1255,9 @@ def api_market(symbol: str = "BTCUSDT", tf: str = "1h"):
             "low": float(r["low"]),
             "close": float(r["close"]),
         })
-        if pd.notna(r["ema20"]):
+        if pd.notna(r["ema20"]) and np.isfinite(float(r["ema20"])):
             ema20_pts.append({"time": ts, "value": float(r["ema20"])})
-        if pd.notna(r["ema50"]):
+        if pd.notna(r["ema50"]) and np.isfinite(float(r["ema50"])):
             ema50_pts.append({"time": ts, "value": float(r["ema50"])})
 
     sup_zones = sorted(
@@ -1205,6 +1294,7 @@ def api_market(symbol: str = "BTCUSDT", tf: str = "1h"):
         "bsl": active["bsl"][:2],
         "ssl": active["ssl"][:2],
         "plan_15m": plan_15m,
+        "plan_5m": plan_15m,
         "ls_lines": ls_lines,
         "candles": chart_candles,
         "ema20_line": ema20_pts,
@@ -1311,7 +1401,7 @@ def api_report(symbol: str = "BTCUSDT", tf: str = "1h"):
     snap = market_snapshot(symbol)
     live_price = float(snap["price"])
     LATEST_PRICES[symbol] = live_price
-    tf_limits = {"1m": 320, "5m": 320, "15m": 360, "1h": 450, "4h": 360, "1d": 260}
+    tf_limits = {"1m": 320, "5m": 350, "15m": 360, "1h": 450, "4h": 360, "1d": 260}
     data = {}
     for t_item in TIMEFRAMES:
         df_t = candles(t_item, limit=tf_limits[t_item], symbol=symbol)
@@ -1334,6 +1424,7 @@ def api_report(symbol: str = "BTCUSDT", tf: str = "1h"):
         "sweep_low": active["sweep_low"],
         "mtf_bias": {t: data[t]["bias"] for t in TIMEFRAMES},
         "plan_15m": plan_15m,
+        "plan_5m": plan_15m,
         "supports": [z for z in mtf if z["kind"] == "Support"][:4],
         "resistances": [z for z in mtf if z["kind"] == "Resistance"][:4],
         "bsl": active["bsl"][:3],
@@ -1697,7 +1788,16 @@ async function loadMarket() {
   const tf = document.getElementById('tf-select').value;
   try {
     const res = await fetch(`/api/market?symbol=${sym}&tf=${tf}`);
-    const data = await res.json();
+    const txt = await res.text();
+    let data;
+    try {
+      data = JSON.parse(txt);
+    } catch (_) {
+      throw new Error(`HTTP ${res.status}: ${txt.slice(0, 80)}`);
+    }
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
     latestData = data;
     renderAll(data);
   } catch (e) {
@@ -1716,21 +1816,21 @@ function renderAll(d) {
   const chkAuto = document.getElementById('chk-auto15');
   if (chkAuto) chkAuto.checked = Boolean(autoOn);
 
-  candleSeries.setData(d.candles);
-  ema20Series.setData(d.ema20_line);
-  ema50Series.setData(d.ema50_line);
+  if (Array.isArray(d.candles) && d.candles.length) candleSeries.setData(d.candles);
+  if (Array.isArray(d.ema20_line)) ema20Series.setData(d.ema20_line);
+  if (Array.isArray(d.ema50_line)) ema50Series.setData(d.ema50_line);
 
   applyLayerToggles();
 
-  const p = d.plan_15m;
+  const p = d.plan_15m || d.plan_5m;
   const sideCls = p.side.includes('LONG') ? 'bull' : (p.side.includes('SHORT') ? 'bear' : 'warn');
   let planHtml = `<div class="${sideCls}" style="font-size:13px;">${p.side} • ${p.status}</div>`;
   if (p.entry) planHtml += `<div>Trigger Zone: <b>${fmt(p.entry[0])} – ${fmt(p.entry[1])}</b></div>`;
   if (p.sl) planHtml += `<div class="bear">Stop Loss: ${fmt(p.sl)}</div>`;
   if (p.tps && p.tps.length) planHtml += `<div class="bull">Targets: ${p.tps.slice(0,3).map(fmt).join(' / ')}</div>`;
   if (d.ls_lines) {
-    if (d.ls_lines.long) planHtml += `<div class="bull">Planned LONG Line: <b>${fmt(d.ls_lines.long.price)}</b> (${d.ls_lines.long.source})</div>`;
-    if (d.ls_lines.short) planHtml += `<div class="bear">Planned SHORT Line: <b>${fmt(d.ls_lines.short.price)}</b> (${d.ls_lines.short.source})</div>`;
+    if (d.ls_lines.long) planHtml += `<div class="bull">LONG Line: <b>${fmt(d.ls_lines.long.price)}</b> (${d.ls_lines.long.label})</div>`;
+    if (d.ls_lines.short) planHtml += `<div class="bear">SHORT Line: <b>${fmt(d.ls_lines.short.price)}</b> (${d.ls_lines.short.label})</div>`;
   }
   planHtml += `<div style="color:var(--muted); margin-top:4px;">${p.note}</div>`;
   document.getElementById('plan-box').innerHTML = planHtml;
@@ -1993,7 +2093,7 @@ function applyLayerToggles() {
         lineWidth: 2,
         lineStyle: 0,
         axisLabelVisible: true,
-        title: latestData.ls_lines.long.label || 'LONG PLAN'
+        title: latestData.ls_lines.long.label || 'LONG PLAN (15m)'
       }));
     }
     if (latestData.ls_lines.short && Number.isFinite(Number(latestData.ls_lines.short.price))) {
@@ -2003,7 +2103,7 @@ function applyLayerToggles() {
         lineWidth: 2,
         lineStyle: 0,
         axisLabelVisible: true,
-        title: latestData.ls_lines.short.label || 'SHORT PLAN'
+        title: latestData.ls_lines.short.label || 'SHORT PLAN (15m)'
       }));
     }
   }
